@@ -165,6 +165,60 @@ const CONTEXT_MANAGER_SUMMARY_RATIO = 0.3
 const CONTEXT_MANAGER_COMPRESSION_THRESHOLD = 0.85
 
 /**
+ * Sentinel thrown by the per-attempt model-call unit to request another attempt.
+ *
+ * The model-call loop is structured so that one attempt — emit
+ * `BeforeModelCallEvent`, invoke the model, emit `AfterModelCallEvent` — is a
+ * self-contained generator that *throws* on failure. A hook that sets
+ * `event.retry` is translated into this throw so that whatever drives the loop
+ * ({@link ModelCallDriver}) can decide, uniformly, whether to run the attempt
+ * again. It carries no payload; it means only "the attempt asked to be retried".
+ */
+export class RetryRequested extends Error {
+  constructor() {
+    super('model call requested a retry')
+    this.name = 'RetryRequested'
+  }
+}
+
+/**
+ * Drives the model-call retry loop. Receives the per-attempt unit `attempt` — a
+ * generator that emits native `Before`/`After` model-call events and either
+ * returns (success; the result is captured by the framework out-of-band) or
+ * throws: {@link RetryRequested} to ask for another attempt, or any other error
+ * to propagate. A driver runs `attempt` and, on a `RetryRequested` throw, may run
+ * it again; any other error must propagate.
+ *
+ * The default ({@link defaultModelCallDriver}) reproduces the framework's
+ * historical behavior. An adopter can instead supply a driver that owns the loop
+ * itself — e.g. a stream `withRetry` combinator with its own backoff and error
+ * classification — without the framework needing to know how retries are
+ * scheduled. Because the driven unit sits *inside* the emission boundary, every
+ * attempt still produces a genuine `AfterModelCallEvent` on the hook bus.
+ */
+export type ModelCallDriver = (
+  attempt: () => AsyncGenerator<AgentStreamEvent, void, undefined>
+) => AsyncIterable<AgentStreamEvent>
+
+/**
+ * The historical loop, expressed as a driver: run an attempt; if it throws
+ * {@link RetryRequested}, run it again; otherwise return (success) or propagate
+ * (any other error). Installed when no `modelCallDriver` is configured, so
+ * behavior is unchanged for every existing caller.
+ */
+export const defaultModelCallDriver: ModelCallDriver = async function* (attempt) {
+  while (true) {
+    try {
+      yield* attempt()
+      return
+    } catch (err) {
+      if (err instanceof RetryRequested) continue
+      throw err
+    }
+  }
+}
+
+/**
  * Configuration object for creating a new Agent.
  */
 export type AgentConfig = {
@@ -250,6 +304,19 @@ export type AgentConfig = {
    * - `null` or `[]`: retries are explicitly disabled; failures propagate to the caller.
    */
   retryStrategy?: RetryStrategy | RetryStrategy[] | null
+  /**
+   * Drives the model-call retry loop. When omitted, the framework's historical
+   * loop is used ({@link defaultModelCallDriver}): each attempt emits native
+   * `Before`/`After` model-call events, and a hook-set `event.retry` runs the
+   * attempt again. Supplying a driver lets an adopter own the loop itself — e.g.
+   * wrap the per-attempt unit in a `withRetry` combinator with its own backoff
+   * and error classification — while still emitting genuine per-attempt events,
+   * because the driven unit sits *inside* the emission boundary.
+   *
+   * Typically paired with `retryStrategy: null` (the driver, not a
+   * {@link RetryStrategy} hook, now owns retry classification and scheduling).
+   */
+  modelCallDriver?: ModelCallDriver
   /**
    * Intervention handlers evaluated in registration order at each lifecycle point.
    */
@@ -473,6 +540,8 @@ export class Agent implements LocalAgent, InvokableAgent {
   private _abortSignal: AbortSignal = this._abortController.signal
   private _printer?: Printer
   private _structuredOutputSchema?: z.ZodSchema | undefined
+  /** Drives the model-call retry loop; defaults to {@link defaultModelCallDriver}. */
+  private readonly _modelCallDriver: ModelCallDriver
   /** Tracer instance for creating and managing OpenTelemetry spans. */
   private _tracer: Tracer
   /** Meter instance for accumulating loop metrics during invocation. */
@@ -554,6 +623,10 @@ export class Agent implements LocalAgent, InvokableAgent {
             ? config.retryStrategy
             : [config.retryStrategy]
     warnOnDuplicateRetryStrategyTypes(retryStrategies)
+
+    // A model-call driver owns the retry loop; the default reproduces the
+    // historical `while (true)` behavior (loop on a hook-set `event.retry`).
+    this._modelCallDriver = config?.modelCallDriver ?? defaultModelCallDriver
 
     // Initialize plugin registry with all plugins to be initialized during initialize().
     // Ordering notes:
@@ -1930,19 +2003,34 @@ export class Agent implements LocalAgent, InvokableAgent {
       streamOptions.toolChoice = toolChoice
     }
 
-    let attemptCount = 1
-    while (true) {
+    let attemptCount = 0
+    let capturedResult: StreamAggregatedResult | undefined
+
+    // async function* doesn't bind lexical `this`; capture for the attempt unit.
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const self = this
+
+    // One model-call attempt as a self-contained, self-emitting unit: estimate
+    // input tokens, emit BeforeModelCallEvent, invoke the model, emit
+    // AfterModelCallEvent. It *throws* on failure or when a hook requests a retry
+    // (RetryRequested), so whatever drives the loop can decide uniformly whether
+    // to run it again. The success value is handed back out-of-band via
+    // `capturedResult`, because a generator's return value is invisible to a
+    // stream driver (e.g. withRetry) that only forwards yielded events.
+    const attemptModelCall = async function* (): AsyncGenerator<AgentStreamEvent, void, undefined> {
+      attemptCount += 1
+
       // Estimate input tokens for the upcoming model call (non-fatal if estimation fails)
       let projectedInputTokens: number | undefined
       try {
-        projectedInputTokens = await this._estimateInputTokens(streamOptions)
+        projectedInputTokens = await self._estimateInputTokens(streamOptions)
       } catch (e) {
         logger.debug(`error=<${e}> | token estimation failed, proceeding without estimate`)
       }
 
       const beforeModelCallEvent = new BeforeModelCallEvent({
-        agent: this,
-        model: this.model,
+        agent: self,
+        model: self.model,
         invocationState,
         ...(projectedInputTokens !== undefined && { projectedInputTokens }),
       })
@@ -1954,8 +2042,8 @@ export class Agent implements LocalAgent, InvokableAgent {
         const message = new Message({ role: 'assistant', content: [new TextBlock(cancelText)] })
         const stopData: ModelStopData = { message, stopReason: 'endTurn' }
         const afterModelCallEvent = new AfterModelCallEvent({
-          agent: this,
-          model: this.model,
+          agent: self,
+          model: self.model,
           attemptCount,
           stopData,
           invocationState,
@@ -1963,21 +2051,21 @@ export class Agent implements LocalAgent, InvokableAgent {
         yield afterModelCallEvent
 
         if (afterModelCallEvent.retry) {
-          attemptCount += 1
-          continue
+          throw new RetryRequested()
         }
 
-        return { message, stopReason: 'endTurn' }
+        capturedResult = { message, stopReason: 'endTurn' }
+        return
       }
 
       try {
-        const result = yield* this._invokeModelWithMiddleware(invocationState, toolChoice, projectedInputTokens)
+        const result = yield* self._invokeModelWithMiddleware(invocationState, toolChoice, projectedInputTokens)
 
         // Accumulate token usage and model latency metrics
-        this._meter.updateCycle(result.metadata)
+        self._meter.updateCycle(result.metadata)
 
         yield new ModelMessageEvent({
-          agent: this,
+          agent: self,
           message: result.message,
           stopReason: result.stopReason,
           invocationState,
@@ -1985,7 +2073,7 @@ export class Agent implements LocalAgent, InvokableAgent {
 
         // Handle user content redaction if guardrails blocked input
         if (result.redaction?.userMessage) {
-          this._redactLastMessage(result.redaction.userMessage)
+          self._redactLastMessage(result.redaction.userMessage)
         }
 
         const stopData: ModelStopData = {
@@ -1995,8 +2083,8 @@ export class Agent implements LocalAgent, InvokableAgent {
         }
 
         const afterModelCallEvent = new AfterModelCallEvent({
-          agent: this,
-          model: this.model,
+          agent: self,
+          model: self.model,
           attemptCount,
           stopData,
           invocationState,
@@ -2004,18 +2092,24 @@ export class Agent implements LocalAgent, InvokableAgent {
         yield afterModelCallEvent
 
         if (afterModelCallEvent.retry) {
-          attemptCount += 1
-          continue
+          throw new RetryRequested()
         }
 
-        return result
+        capturedResult = result
+        return
       } catch (error) {
+        // A retry request from the success path above is not a model failure —
+        // re-throw it unchanged for the driver, without emitting an error event.
+        if (error instanceof RetryRequested) {
+          throw error
+        }
+
         const modelError = normalizeError(error)
 
         // Create error event
         const errorEvent = new AfterModelCallEvent({
-          agent: this,
-          model: this.model,
+          agent: self,
+          model: self.model,
           attemptCount,
           error: modelError,
           invocationState,
@@ -2032,14 +2126,25 @@ export class Agent implements LocalAgent, InvokableAgent {
 
         // After yielding, hooks have been invoked and may have set retry
         if (errorEvent.retry) {
-          attemptCount += 1
-          continue
+          throw new RetryRequested()
         }
 
         // Re-throw error
         throw error
       }
     }
+
+    // The driver owns the loop: it runs an attempt, retries on RetryRequested,
+    // and propagates any other error. The default reproduces today's `while`.
+    yield* this._modelCallDriver(attemptModelCall)
+
+    // Set by the last successful attempt (or a cancel short-circuit). A driver
+    // that returns without producing one has violated its contract (it must
+    // either yield an attempt through to success or propagate an error).
+    if (capturedResult === undefined) {
+      throw new Error('model-call driver returned without producing a result')
+    }
+    return capturedResult
   }
 
   /**
